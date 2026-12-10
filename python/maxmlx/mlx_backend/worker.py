@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import inspect
 import os
+import sys
 import time as _time
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Dict, Iterator, List, Optional, Tuple
@@ -430,8 +431,16 @@ class MlxScheduler:
         from .mtp_draft import sidecar_path
 
         draft_ref = str(config.draft_model).strip()
+        # An architecture may bring its own drafters (its MTP head, a block
+        # drafter): its module then has `load_drafter`, which returns None for
+        # a reference that is not one of them.
+        text = getattr(self.model, "language_model", self.model)
+        own = getattr(sys.modules.get(type(text).__module__), "load_drafter", None)
+        self.draft = own(self.model, self._model_dir(config), draft_ref, k) if own else None
         side = None if draft_ref.lower() == "mtp" else sidecar_path(draft_ref)
-        if draft_ref.lower() == "mtp" or side:
+        if self.draft is not None:
+            pass
+        elif draft_ref.lower() == "mtp" or side:
             # The checkpoint's own MTP head: one layer, sharing the trunk's
             # tokenizer and lm_head. See mtp_draft.py for why that shape wins.
             # A path to a sibling artifact's mtp.* sidecar counts as "own":
