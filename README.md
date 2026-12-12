@@ -4,125 +4,190 @@
 
 **Serve MoE models bigger than your memory — on the Mac you already own.**
 
-An independent fork of [FlashML's FreeToken](https://github.com/FlashML-org/FreeToken)
-that turns the edge-native MoE serving engine into an Apple-silicon-first runtime:
-maximum tokens out of minimum memory.
+An Apple-silicon-first fork of [FlashML's FreeToken](https://github.com/FlashML-org/FreeToken):
+maximum tokens out of minimum memory, through OpenAI- and Anthropic-compatible APIs.
 
 </div>
 
-## What it does
+## What it is
 
-maxMLX serves Mixture-of-Experts models whose weights do not fit the memory you
-want to give them. On Apple silicon it executes via [MLX](https://github.com/ml-explore/mlx),
-keeping only the dense core resident and serving the routed experts from an
-elastic, hard-budgeted slot cache backed by direct SSD reads — or, when the model
-fits, from a zero-copy memory-mapped store at resident-kernel speed.
+maxMLX is a local inference server for Apple silicon, built on
+[MLX](https://github.com/ml-explore/mlx). Its core is serving
+Mixture-of-Experts models whose weights do not fit the memory you want to give
+them: the dense core stays resident, and the routed experts come either from a
+zero-copy memory-mapped store (when the model fits, at resident-kernel speed)
+or from a hard-budgeted slot cache backed by direct SSD reads (when it does
+not).
 
-Measured on a 32 GB M1 Max (all through the real HTTP serving path):
+Around that it ships speculative decoding with exact rejection sampling,
+hand-written Metal decode kernels, a prefix cache that survives restarts, a
+web console with chat, and image and video generation in the same chat.
 
-| model (4-bit) | memory | decode |
+## Measured
+
+32 GB M1 Max, through the real HTTP serving path unless noted:
+
+| Model | Memory | Decode |
 |---|---|---|
-| DeepSeek-V4-Flash 2-bit (86 GiB checkpoint) | **13 GiB** hard budget | ~3.3 tok/s |
-| Qwen3-Coder-Next-**80B** (42 GiB checkpoint) | **10 GiB** hard budget | 7.4–10 tok/s |
-| Qwen3-Coder-Next-**80B** | **3.4 GiB** hard budget | ~5 tok/s |
-| Ornith-1.5-**35B**-A3B (18 GiB checkpoint) | 1.3 GiB owned + page cache | 75–77 tok/s |
-| Ornith-1.5-35B-A3B + its **native MTP head** as drafter (k=2) | + 1.7 GiB head | **109–111 tok/s** English/math, 75–80 German chat |
-| Qwen3.8-**27B** dense hybrid + native MTP head (k=3) | 14 GiB resident | 32–35 tok/s English/math, 24–27 German chat, single stream; two parallel streams ~40 tok/s aggregate (peaks 43) at 17–21 each; prefill 95–120 tok/s served |
-| MiMo-V2.6-Qwen-**9B**-MTPLX **6-bit** + its MTP head (k=3) | 8.5 GiB resident | **70–74 tok/s** English/math, ~43 German chat (38.9 without the draft; 36 with it before the 6-bit small-M verify kernel) |
+| DeepSeek-V4-Flash 2-bit (304 B, 86 GiB checkpoint) | **13 GiB** hard budget | ~3.3 tok/s |
+| Qwen3-Coder-Next-**80B**-A3B 4-bit (42 GiB checkpoint) | **10 GiB** hard budget | 7.4–10 tok/s |
+| Qwen3-Coder-Next-80B-A3B 4-bit | **3.4 GiB** hard budget | ~5 tok/s |
+| Ornith-1.5-**35B**-A3B 4-bit (18 GiB checkpoint) | 1.3 GiB owned + page cache | 75–77 tok/s |
+| Ornith-1.5-35B-A3B + its native MTP head (k=2) | + 1.7 GiB head | **109–111 tok/s** English/math, 75–80 German chat |
+| Qwen4-**35B**-A3B 4-bit (`qwen4_moe`, 33 GiB checkpoint) | 18.4 GiB resident, 16.9 GiB of it the file-backed expert store | **76–77 tok/s**, 80.9–82.8 in-process; context cache 21 KB a token |
+| Recursive **Flint 40B**-A2.5B, 3-bit experts (17.8 GB checkpoint) | resident | **94 tok/s**, 83 at 4k context, 67 at 16k (in-process) |
+| Qwen3.8-**27B** dense hybrid + native MTP head (k=3) | 14 GiB resident | 32–35 tok/s English/math, 24–27 German chat; two streams ~40 tok/s aggregate |
+| MiMo-V2.6-Qwen-**9B**-MTPLX 6-bit + its MTP head (k=3) | 8.5 GiB resident | **70–74 tok/s** English/math, ~43 German chat |
 | Qwen3.8-Flash-Next **Niwaki-99B**-A5B 3-bit (`qwen4_exp`, 34 GiB checkpoint) | ~3.5 GiB owned + page cache | 17 tok/s, prefill 277 tok/s (spike path) |
 
-The Niwaki row is the newest and the least finished: Qwen's `qwen4_exp`
-preview architecture (a 51 B-parameter n-gram "phrase book" beside the MoE
-brain) does not load through mlx-lm, so `benchmarks/qwen4_exp/` runs
-mlx-vlm's implementation with maxMLX's stores attached — the 13 GiB
-n-gram table gathered row by row from disk, the routed experts from the
-mapped store — behind a small OpenAI-style server. Upstream FreeToken pins
-every expert in RAM and cannot run this family on 32 GB at all; integration
-into `mt serve` is the next step.
+Notes on the rows:
 
-The speculative rows use the checkpoint's own multi-token-prediction head as
-the drafter (`--draft-model mtp`, or a path to a sibling artifact's
-`mtp.safetensors`) with distribution-exact rejection sampling — and, on the
-A3B, whole-MoE Metal kernels that run router, top-8, packed gate/up, SwiGLU,
-fused down and the shared expert in four launches per layer for the 2–3-row
-verify windows (and three for a single decode row — measured +1%: the wide
-command buffers already hide the stock block's launches, so in situ it is
-bandwidth-bound). Acceptance is text-dependent: on Ornith at k=2 ~2.7 tokens
-per verify on English/math and ~1.9 on free-form German chat, measured
-2026-09-12 after the head's norm calibration (`MtpDrafter.calibrate_norms`;
-the uncalibrated head accepted 2.4 / 1.5 and served 89–94 / 55–61, which is
-why the draft used to lose on German chat and no longer does) — the server
-logs it, and `--enable-cache-report` exposes per-request cache hits to any
-client. The Ornith, 27B and Niwaki rows were re-measured on 2026-09-11/12;
-the 80B and DeepSeek rows date from before 2026-09-02 and were taken under
-the background-QoS clamp described in [docs/mlx.md](docs/mlx.md), so read
-them as lower bounds.
+- **80B and DeepSeek** are the point of the project: a checkpoint 1.3× and
+  2.7× the machine's RAM, serving usable tokens. The 80B range is a cold
+  server (7.4 tok/s right after start) against a warm one (~10 tok/s once the
+  slot cache has settled). Both rows predate 2026-09-02 and were taken under
+  a background-QoS clamp, so read them as lower bounds.
+- **Speculative rows** draft with the checkpoint's own multi-token-prediction
+  head. Acceptance depends on the text: on Ornith at k=2 ~2.7 tokens per
+  verify on English/math, ~1.9 on free-form German chat.
+- **Qwen4-35B-A3B** (`lesa80/Qwen4-35B-A3B-MLX-Q4`, measured 2026-12-06 to
+  2026-12-10) is the model current work targets: 40 layers of three gated
+  delta nets and one sparse attention layer, four hyper-connection streams,
+  and a hashed n-gram embedding whose 11.9 GiB table stays in a mapped file.
+  Plain decode went from 57.9 to 80.9–82.8 tok/s in-process (79.5 on new
+  text, 76–77 served). Its MTP head and a DFlash2 block drafter are supported
+  but off by default: on this machine they do not reliably beat the plain
+  decode. It is served as text only (the vision tower is not loaded), and it
+  is not in the architecture registry yet (see Quick start).
+- **Flint** was measured in-process on 2026-10-22, not through HTTP.
+  Speculation does not pay on Flint (no MTP head; each extra verify row costs
+  ~6–7 ms).
+- **Niwaki** is a preview architecture mlx-lm cannot load:
+  `benchmarks/qwen4_exp/` runs mlx-vlm's implementation with maxMLX's stores
+  attached behind a small OpenAI-style server. Integration into `mt serve` is
+  not done.
 
-The 80B range is the spread between a cold server (7.4 tok/s measured over
-HTTP right after start) and a warm one (~10 tok/s once the slot cache has
-settled and the miss rate has fallen from ~19% to ~11%). DeepSeek-V4-Flash is
-304 B parameters at 2.7x this machine's RAM — see [docs/mlx.md](docs/mlx.md)
-for what that model needs beyond the usual path.
+> An informal comparison, not a benchmark: in LM Studio on the same machine
+> the 35B served about 10 tok/s slower, and the 42 GiB 80B could not be
+> loaded at all, because resident-only runtimes need the whole model inside
+> Metal's working-set limit.
 
-The 80B rows are the point: a checkpoint 1.3× the machine's total RAM, serving
-usable tokens inside a quarter of its size — with follow-up TTFT of ~2-3 s via
-the prefix cache and short-remainder banked prefill. The workload is memory- and
-I/O-bound, not compute-bound: it runs cool enough for fanless MacBooks that CPU
-runtimes grill at 100 °C.
+## What's in it
 
-> **An informal experiment, not a controlled benchmark:** we copied the same
-> two checkpoints into LM Studio (a resident-only MLX runtime) on the same
-> machine. The 35B served, about 10 tok/s slower than maxMLX; the 42 GiB 80B
-> could not be loaded at all — resident-only runtimes need the entire model
-> inside Metal's working-set limit, which is exactly the constraint maxMLX's
-> expert offload removes. One run, default settings on both sides; read it as
-> an illustration of the category difference, not as a measured comparison.
+**Serving modes** ([docs/mlx.md](docs/mlx.md))
+- *Resident*: plain mlx-lm execution, the whole model in memory.
+- *Mapped expert store* (`--moe-backend offload`): experts repacked once into a
+  page-aligned store and mapped read-only into MLX, zero copies, residency
+  managed by the OS.
+- *Expert slot cache* (`--moe-cache-size` / `-rate` / `-auto`): a hard budget
+  of expert slots, misses read from the SSD, resizable live from the console or
+  `/admin/cache/rebuild`. Decode speculates on residency and redoes a step
+  only on a miss.
+- *Per-expert residency* (`MAXMLX_MLX_EXPERT_RESIDENCY=expert`, opt-in): only
+  experts actually routed become resident. Slower, but flat under memory
+  pressure.
 
-Everything is served through **OpenAI- and Anthropic-compatible APIs** (Claude
-Code and Codex point at it directly), with a built-in single-file **web console**
-(chat, live throughput, request log, elastic cache slider) at the server root.
+**Speculative decoding**
+- Native MTP heads (`--draft-model mtp`) or a separate draft model, verified
+  with distribution-exact rejection sampling. The output distribution is the
+  model's own.
+- Prompt lookup drafts (`MAXMLX_MLX_LOOKUP=1`) for edits and quoted input.
+- Qwen4-35B-A3B: its MTP head, or a DFlash2 block drafter
+  (`--draft-model <draft dir>`), with verify windows of up to 8 rows.
 
-## Hardware reality (read before expecting datacenter numbers)
+**Decode kernels** (Metal, via `mx.fast.metal_kernel`)
+- Whole-MoE verify kernels for Qwen3.5-family A3B models: router, top-8,
+  gate/up, SwiGLU, down and shared expert in four launches per layer.
+- Small-M quantized matmul for 2–4-row verify windows (4- and 6-bit).
+- Flint: fp32-accumulating router matvec and a two-launch routed-expert kernel
+  (3- and 4-bit).
+- Qwen4-35B-A3B: kernels for the hyper-connection mix, the gated-delta-net
+  step and the MoE router of a decode row, and the small-M kernel for verify
+  windows of 5–8 rows (8 rows 61 → 45 ms).
+- Long context: a tail KV cache plus a split-K attention kernel, so decode
+  no longer copies the whole KV buffer every token (Flint 16k 45 → 67 tok/s;
+  Ornith's attention layers 5.7 → 2.6 ms per token at 16k, synthetic).
 
-Do not expect a CUDA serving engine's GPU throughput from a Mac — the ceiling is
-the hardware, not the software, and the remaining software headroom is thin
-(what there was — deep MoE decode is kernel-launch-bound, not bandwidth-bound,
-which is what the command-buffer tuning, the fused/compiled blocks and the
-whole-MoE verify kernels harvest — is largely spent):
+**Long context on Qwen4-35B-A3B** (sparse attention: a query reads 512 blocks
+of 4 tokens, chosen by an indexer)
+- The prefill evaluates its attention in blocks. One layer's working memory
+  for a 2048-token chunk stays at 0.36–0.93 GiB up to 262k tokens of context
+  (the model's sizes, random weights); before, the gather path held about
+  10 GiB from 32k tokens on.
+- The indexer's cache holds what the indexer reads: one key per block and the
+  newest raw keys, 65 B instead of 512 B a token a layer, with the same
+  choices bit for bit. The context cache takes 21 KB a token (was 25.6):
+  100k tokens of context cost 2.1 GB.
+- Measured on the full model up to 32.8k tokens (prefill 213–244 tok/s to 16k,
+  180–207 at 24k–32k) and on its first 8 layers up to 350k tokens. The full
+  model past 32.8k is not measured yet.
+- Not wired in yet: a lossless coder for the cached bf16 keys and values
+  (`archs/qwen4_kvpack.py`: a Huffman table per column for sign and exponent,
+  the mantissa as it is, Metal kernels that read single blocks). On real keys
+  and values it packs 1.47×, exact for every bit pattern. The cache that
+  would hold packed blocks is not built.
 
-- **Bandwidth is the wall.** Apple unified memory moves ~100–400 GB/s
-  (Air → Max) where a desktop GPU's VRAM moves 1–2 TB/s, and the offload
-  source here is the SSD (~3–7 GB/s) where CUDA streams experts from pinned
-  host RAM over PCIe at a steady ~25 GB/s. Decode on the offload path is
-  fetch-bound: measured on the 80B, the expert reads alone cost ~60 ms per
-  token — no amount of compute tuning removes an I/O bill.
-- **Most CUDA optimizations do not port.** A CUDA engine's core tricks —
-  a device-side slot cache with GPU-initiated copies, CUDA graphs over the
-  decode loop, second-stream full-tensor prefetch with pinned host memory,
-  batched hit/miss device-to-device splits, fused Marlin/NVFP4 kernels — all
-  assume the GPU can drive memory traffic independently of the host. Under
-  MLX, file I/O cannot be issued from inside the lazy graph and every routing
-  decision costs a host sync, so those designs have no Metal equivalent. We
-  measured the honest substitutes (madvise read-ahead, cross-layer prediction
-  on the decode path, wider speculative windows) and documented the ones that
-  LOST in [docs/mlx.md](docs/mlx.md) rather than shipping them.
-- The one structural advantage the Mac has is the one maxMLX is built
-  around: unified memory lets file-backed weights be mapped zero-copy and
-  residency be OS-elastic — a shape of elasticity a discrete-VRAM GPU cannot
-  offer at all. The mapping mode decides whether that holds: the expert
-  store is mapped read-only shared (`mode="r"`). A copy-on-write mapping
-  (`mode="c"`, what 0.2.1 shipped) looked identical in the process footprint
-  but turned every page the GPU touched into anonymous driver-owned memory —
-  a ~17 GiB duplicate of the store that the kernel then compressed: 13.6 s
-  TTFT on the first request after every start, tens of GB of compressor
-  churn, and "20 tok/s" stalls whenever anything else wanted RAM. Measured
-  2026-09-26 on the 32 GB M1 Max: read-only shared mapping gives 0.3 s cold
-  TTFT and zero compressions across a start plus three requests.
+**Server**
+- OpenAI- and Anthropic-compatible APIs with streaming, tools and reasoning
+  parsers. Claude Code, Codex and other agents connect directly
+  (`mt launch claude`).
+- Structured output: `response_format` JSON schemas decoded under a grammar
+  (`pip install 'maxmlx[grammar]'`).
+- Continuous batching, and a prefix cache with an SSD tier that survives
+  restarts (an agent's 9k-token system prompt restores in ~0.5 s). The SSD
+  tier does not store Qwen4's cache layout yet; its in-memory prefix cache
+  works.
+
+**Web console** at `http://localhost:1919/`
+- Dashboard with live throughput, memory and request log.
+- Settings, saved per model to `~/.maxmlx/settings.json`.
+- Chat with conversation list, branches, regenerate, reasoning view and
+  system-prompt profiles.
+- Model switch on the same port, and a downloader for Hugging Face and
+  ModelScope.
+
+**Images and video in the chat**
+- Images with FLUX.2 Klein through [mflux](https://github.com/filipstrand/mflux)
+  (`pip install -e .[images]`): ~30 s for 1024² on the M1 Max, reference
+  images supported, also on `POST /v1/images/generations`.
+- Short clips with sound through LTX-2.x
+  ([ltx-2-mlx](https://github.com/dgrauet/ltx-2-mlx)), as background jobs.
+- Both run in worker processes of their own that exit when idle and return
+  their memory to the language model.
+
+**Command line**
+- `mt serve`: the server.
+- `mt shell`: chat in the terminal, attached or self-serving.
+- `mt ctl`: health, stats and request log of a running server, live cache resize.
+- `mt launch <agent>`: configure and start a coding agent against it.
+- `mt daemon`: a torch-free supervisor that keeps `mt serve` running
+  ([design](python/maxmlx/daemon/README.md)).
+
+## Hardware reality
+
+Do not expect a CUDA engine's throughput from a Mac. The ceiling is the
+hardware, and most of the software headroom is already spent.
+
+- **Bandwidth is the wall.** Unified memory moves ~100–400 GB/s (Air → Max),
+  a desktop GPU 1–2 TB/s. The offload source here is the SSD (~3–7 GB/s).
+  On the 80B the expert reads alone cost ~60 ms per token.
+- **Most CUDA tricks do not port.** Under MLX, file I/O cannot be issued from
+  inside the lazy graph and every routing decision costs a host sync. The
+  substitutes we tried, and the ones that lost, are in
+  [docs/mlx.md](docs/mlx.md).
+- **What the Mac does have** is unified memory: file-backed weights can be
+  mapped zero-copy and their residency is elastic. That only holds for a
+  read-only shared mapping. A copy-on-write mapping (0.2.1 and earlier)
+  turned the store into ~17 GiB of anonymous memory: 13.6 s first-request
+  TTFT instead of 0.3 s.
+- **No lossy shortcuts.** Speedups that change the output, such as skipping
+  low-weight experts, are measured and left out. Speculation is
+  distribution-exact.
 
 ## Quick start
 
 ```bash
-git clone https://github.com/notagentdev/maxMLX.git && cd maxmlx
+git clone https://github.com/notagentdev/maxMLX.git && cd maxMLX
 python3 -m venv .venv && source .venv/bin/activate
 pip install -e .
 
@@ -133,60 +198,49 @@ mt serve --model ornith-ai/Ornith-1.5-35B-A3B-MLX-4bit --moe-backend offload
 mt serve --model mlx-community/Qwen3-Coder-Next-4bit \
     --moe-backend offload --moe-cache-rate 0.2
 
-# speculative decoding from the checkpoint's own MTP head (also accepts a
-# path to a sibling artifact's mtp sidecar for conversions that ship without it)
+# speculative decoding from the checkpoint's own MTP head
 mt serve --model ornith-ai/Ornith-1.5-35B-A3B-MLX-4bit --moe-backend offload \
-    --draft-model /path/to/mtp/weights.safetensors --draft-tokens 2
+    --draft-model mtp --draft-tokens 2
+
+# Qwen4-35B-A3B from a local copy of lesa80/Qwen4-35B-A3B-MLX-Q4
+# (not in the architecture registry yet: pre-import its module)
+MAXMLX_MLX_PREIMPORT=maxmlx.mlx_backend.archs.qwen4_moe \
+    mt serve --model-path downloads/Qwen4-35B-A3B-MLX-Q4 --moe-backend offload \
+    --reasoning-parser qwen3
 ```
 
-Then open `http://localhost:1919/` for the console, or point any OpenAI/Anthropic
-client at it. **Start the server from a regular shell**, not from a
-background-band launcher: macOS clamps a background task's Metal threads and
-the clamp is inherited and inescapable from inside — measured, it halves
-batched decode (details in [docs/mlx.md](docs/mlx.md)). The cache budget resizes live (`/admin/cache/rebuild` or the console
-slider), and between requests the scheduler rebalances slots across layers by
-observed miss pressure. See **[docs/mlx.md](docs/mlx.md)** for the full macOS
-guide: serving modes, benchmarks, speculative decoding (`--draft-model`), and
-the honest negative results.
+Then open `http://localhost:1919/`, or point any OpenAI or Anthropic client at
+it.
 
-### Web settings
+**Start the server from a regular shell**, not from a background launcher.
+macOS clamps a background task's Metal threads, the clamp is inherited, and it
+halved batched decode in our measurement.
 
-The console separates **Dashboard**, **Settings**, and **Chat**. Settings groups
-cover generation (including top-k/top-p), context and reasoning limits, expert
-serving and memory budgets, MTP/draft decoding, prefix-cache storage, network,
-and agent connection commands.
+## Documentation
 
-The single **Save** button below the settings saves all modified sections in one
-request and applies live options. Engine changes wait for an explicit
-**Apply saved settings & restart** action. That action restarts model
-workers, clears caches and aborts active requests. Host/port changes require a
-full server restart. Files are written atomically to `~/.maxmlx/settings.json`:
-model settings are scoped by model path/ID, network settings are global. Override
-the file with `--settings-file` or `MAXMLX_SETTINGS_FILE`. Explicit CLI flags
-win over saved settings at startup. Settings mutations are restricted to
-same-origin loopback clients; the UI does not enable unauthenticated LAN binds.
-A static HTML preview cannot save settings or perform inference.
+| | |
+|---|---|
+| [docs/install.md](docs/install.md) | requirements and install |
+| [docs/quickstart.md](docs/quickstart.md) | first server, first request, terminal chat, coding agents |
+| [docs/cli.md](docs/cli.md) | every `mt` command and flag |
+| [docs/models.md](docs/models.md) | checkpoints measured here, serving modes |
+| [docs/mlx.md](docs/mlx.md) | the full macOS guide: modes, console, images, video, benchmarks, negative results |
+| [benchmarks/README.md](benchmarks/README.md) | benchmark scripts |
+| [tests/README.md](tests/README.md) | the test suite |
+| [CHANGELOG.md](CHANGELOG.md) | changes per release |
 
-maxMLX is Apple-silicon only. The upstream CUDA engine was removed in 0.0.1:
-it could not be built or tested on the target platform, and carrying it forced
-a torch dependency on every install. What remains — server, tokenizer workers,
-scheduler, shell, MLX backend — is ~22k lines that all run here. Installing
-pulls no CUDA ecosystem: no torch, no triton, no flashlib.
+maxMLX is Apple-silicon only. The upstream CUDA engine was removed: it could
+not be built or tested on this platform and forced a torch dependency on every
+install. Installing pulls no torch, triton or CUDA packages.
 
 ## Relationship to FreeToken
 
-maxMLX began as the upstream FreeToken engine and diverged into its own
-project: the MLX backend, the FTW-MLX zero-copy mapped store (v2 writes gate
-and up interleaved per expert, so both run as one gather from a mapped view),
-the MLX expert slot cache with speculate-and-verify decode, the hybrid-capable
-prefix cache with an SSD tier that survives restarts (an agent's 9k-token
-system prompt restores in ~0.5 s instead of re-prefilling), continuous
-batching on MLX, banked short-chunk prefill with cross-layer read-ahead,
-miss-pressure slot rebalancing, native-MTP and draft-model speculative
-decoding with whole-MoE verify kernels, idle re-warming of evicted
-file-backed weights, and the web console were developed here. Distribution and
-import package are `maxmlx`; the module layout follows upstream FreeToken's
-so diffs against it remain readable.
+maxMLX began as the upstream FreeToken engine (forked 2026-08-23) and diverged
+into its own project. Developed here: the MLX backend, the zero-copy mapped
+store, the MLX expert slot cache, the prefix cache with SSD tier, continuous
+batching on MLX, speculative decoding with the verify kernels, the decode
+kernels, and the web console. The module layout still follows upstream's so
+diffs against it stay readable.
 
 If you use the underlying engine for research, cite the FreeToken
 [paper](https://arxiv.org/abs/2608.16157):
@@ -202,17 +256,17 @@ If you use the underlying engine for research, cite the FreeToken
 
 ## Acknowledgment
 
-Upstream FreeToken was deeply inspired by [mini-sglang](https://github.com/sgl-project/mini-sglang)
+Upstream FreeToken was inspired by [mini-sglang](https://github.com/sgl-project/mini-sglang)
 and reused design and code from [SGLang](https://github.com/sgl-project/sglang),
 [vLLM](https://github.com/vllm-project/vllm), [FlashInfer](https://github.com/flashinfer-ai/flashinfer),
 [flash-linear-attention](https://github.com/fla-org/flash-linear-attention),
 [LightLLM](https://github.com/ModelTC/lightllm) and [llama.cpp](https://github.com/ggml-org/llama.cpp).
-The MLX backend additionally learned from [mlx-lm](https://github.com/ml-explore/mlx-lm),
+The MLX backend also learned from [mlx-lm](https://github.com/ml-explore/mlx-lm),
 llama.cpp's Metal mmap path, and the measured ablations of
-[Vates](https://github.com/AMOS144/Vates). The speculative verify path —
-the small-row kernel, the whole-MoE stages and the packed gate/up
-projection — is inspired by [MTPLX](https://github.com/youssofal/MTPLX)
-(Apache-2.0).
+[Vates](https://github.com/AMOS144/Vates). The Qwen4 architecture file is
+vendored from mlx-lm (`qwen4_exp`, with PR #2140; MIT). The speculative verify path is
+inspired by [MTPLX](https://github.com/youssofal/MTPLX) (Apache-2.0), and the
+prompt lookup drafter is ported from [Strata](https://github.com/Niko1221/Strata).
 
 ## License
 

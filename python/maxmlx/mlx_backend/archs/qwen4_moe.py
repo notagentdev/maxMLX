@@ -27,6 +27,9 @@
 #   is two short kernels (qwen4_router.py).
 # * A verify window can keep its accepted rows (`prefix_capture`,
 #   qwen4_prefix.py): the delta nets and the n-gram layer record for it.
+# * The indexer's cache holds what the indexer reads (`QSAIndexerCache`): one
+#   key a block and the newest raw keys, an eighth of a `KVCache` in token
+#   rows. MAXMLX_QWEN4_INDEXER_CACHE=tokens gives the token rows back.
 
 import importlib.util
 import json
@@ -35,7 +38,7 @@ import os
 import re
 import sys
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import mlx.core as mx
 import mlx.nn as nn
@@ -46,6 +49,7 @@ from mlx_lm.models.base import (
     create_ssm_mask,
     scaled_dot_product_attention,
 )
+from mlx_lm.models import cache as _lm_cache
 from mlx_lm.models.cache import ArraysCache, CacheList, KVCache
 from mlx_lm.models.gated_delta import compute_g, gated_delta_update
 from mlx_lm.models.qwen3_5 import GatedDeltaNet as Qwen3_5GatedDeltaNet
@@ -71,6 +75,10 @@ _QUERY_BLOCK = 64
 # scores (heads x queries x keys) would pass `_MASKED_BLOCK_SCORES` a head.
 _MASKED_QUERY_BLOCK = 256
 _MASKED_BLOCK_SCORES = 1 << 23
+
+# The raw keys of this many newest tokens are part of an indexer cache's state;
+# the cache itself keeps up to twice as many (`QSAIndexerCache`).
+_INDEXER_TAIL = 64
 
 # A forward of at least this many positions evaluates its hidden state every
 # few layers (MAXMLX_MLX_PREFILL_PACE, 0 disables): prefill_pacing.py's bound
@@ -473,6 +481,378 @@ def _stack_projections(lins, dtype):
     return project, splits
 
 
+def _stack(parts: List[Tuple[Optional[mx.array], int]], *, newest_last: bool) -> Optional[mx.array]:
+    """The rows [b, n, d] of groups of sequences (None: `b` sequences without
+    rows) as one array [sum b, max n, d]. Shorter rows get zeros at the front
+    when they end at the newest token, else at the back."""
+    have = [a for a, _ in parts if a is not None]
+    if not have:
+        return None
+    n = max(a.shape[1] for a in have)
+    d, dtype = have[0].shape[2], have[0].dtype
+    out = []
+    for a, rows in parts:
+        if a is None:
+            a = mx.zeros((rows, n, d), dtype)
+        elif a.shape[1] < n:
+            gap = (n - a.shape[1], 0) if newest_last else (0, n - a.shape[1])
+            a = mx.pad(a, [(0, 0), gap, (0, 0)])
+        out.append(a)
+    return out[0] if len(out) == 1 else mx.concatenate(out, axis=0)
+
+
+class QSAIndexerCache(_lm_cache._BaseCache):
+    """The indexer's cache: the key of each complete block and the newest raw keys.
+
+    The indexer reads one key a block of `ratio` tokens and the raw keys of the
+    block that is not complete yet. A `KVCache` in token rows (the other cache
+    `QSAIndexer` takes) holds 2 * ratio keys a block for that. This cache holds
+
+    * `blocks` [B, blocks, d]: the key of block j of a sequence at row j, and
+    * `tail` [B, <= 2 * keep, d]: a sequence's newest raw keys, the newest last.
+
+    The tail is longer than a block because of `trim`: a trim leaves a block
+    unfinished whose raw keys must still be there. A trim finds them as long as
+    it takes no more rows than the tail holds beyond that block (`keep` rows
+    always); one that does not raises instead of leaving a wrong cache. The
+    state carries the newest `keep` raw keys.
+
+    Batches follow `BatchKVCache`, which holds the attention's keys beside this
+    cache: every sequence ends at the last buffer column, `left_padding` counts
+    the columns before a sequence's first token, and a prompt of unequal lengths
+    is processed right-padded between `prepare` and `finalize`. Blocks are
+    numbered from a sequence's first token, so padding moves nothing here.
+    """
+
+    step = 256  # the block buffer grows by this many blocks
+
+    def __init__(self, ratio: int, keep: int = _INDEXER_TAIL):
+        self.ratio = int(ratio)
+        self.keep = max(int(keep), self.ratio)
+        self._clear()
+
+    def _clear(self) -> None:
+        self.blocks: Optional[mx.array] = None
+        self.tail: Optional[mx.array] = None
+        self._idx = 0  # buffer columns: the rows of the attention cache
+        # Columns before each sequence's first token. None: no padding, and the
+        # sequences (one entry stands for all of them) are alike.
+        self._pad: Optional[List[int]] = None
+        # In a right-padded prompt: the column each sequence's tokens end at.
+        self._ends: Optional[List[int]] = None
+        self._right: Optional[List[int]] = None
+        self._cut = 0  # the newest rows of `tail` that a trim took
+        self._known = [0]  # the raw keys of each sequence that `tail` holds
+        self._placed = True  # False: a state was set and its meta state not yet
+
+    # -- what the indexer reads ------------------------------------------------------
+
+    @property
+    def left_padding(self) -> Optional[mx.array]:
+        return None if self._pad is None else mx.array(self._pad)
+
+    @property
+    def offset(self):
+        """The position of the next token in its sequence: an int, or an array
+        with one position a sequence of a batch."""
+        if self._pad is None:
+            return self._idx
+        return mx.array([self._idx - p for p in self._pad])
+
+    def block_keys(self, blocks: int, like: mx.array) -> mx.array:
+        """The keys of blocks 0 .. `blocks` - 1 of each sequence, [B, blocks, d].
+        Rows past a sequence's own blocks hold no key: the indexer masks them."""
+        self._room(like.shape[0], blocks, like.shape[-1], like.dtype)
+        return self.blocks if self.blocks.shape[1] == blocks else self.blocks[:, :blocks]
+
+    def arrays(self) -> Tuple[mx.array, ...]:
+        return tuple(a for a in (self.blocks, self.tail) if a is not None)
+
+    def _lengths(self) -> List[int]:
+        """The tokens of each sequence in the buffer."""
+        pads = [0] if self._pad is None else self._pad
+        ends = [self._idx] * len(pads) if self._ends is None else self._ends
+        return [max(0, min(self._idx, e) - p) for p, e in zip(pads, ends)]
+
+    def _tail_rows(self) -> Optional[mx.array]:
+        """The tail without the rows a trim took."""
+        if self.tail is None:
+            return None
+        rows = self.tail.shape[1] - self._cut
+        if rows <= 0:
+            return None
+        return self.tail if self._cut == 0 else self.tail[:, :rows]
+
+    def _room(self, rows: int, blocks: int, d: int, dtype: Any) -> None:
+        have = 0 if self.blocks is None else self.blocks.shape[1]
+        if have >= blocks:
+            return
+        more = mx.zeros((rows, -(-(blocks - have) // self.step) * self.step, d), dtype)
+        self.blocks = more if self.blocks is None else mx.concatenate([self.blocks, more], axis=1)
+
+    # -- growing ---------------------------------------------------------------------
+
+    def append(self, raw_k: mx.array, block_keys: Callable[[mx.array, int], mx.array]) -> int:
+        """Add the raw keys [B, S, d] of S new columns and return the buffer's
+        columns. `block_keys(rows, first)` gives the keys of the complete blocks
+        that `rows` [b, m * ratio, d] hold; the first is block `first` of its
+        sequence."""
+        if not self._placed:
+            raise ValueError("the indexer cache got a state without its meta state")
+        B, S, d = raw_k.shape
+        r, t0 = self.ratio, self._idx
+        pads = [0] if self._pad is None else self._pad
+        if self._pad is not None and len(pads) != B:
+            raise ValueError(f"the indexer cache holds {len(pads)} sequences, the forward has {B}")
+        ends = [t0 + S] * len(pads) if self._ends is None else self._ends
+        # Per sequence: its columns [lo, hi) of the new ones and its tokens before them.
+        spans = []
+        for p, e in zip(pads, ends):
+            lo = min(S, max(0, p - t0))
+            spans.append((lo, max(lo, min(S, e - t0)), max(0, min(t0, e) - p)))
+        old = self._tail_rows()
+        if len(set(spans)) == 1 and len(set(self._known)) == 1:
+            # Sequences that are alike (a single one is): one set of operations.
+            (lo, hi, n0), known = spans[0], self._known[0]
+            x = raw_k if (lo, hi) == (0, S) else raw_k[:, lo:hi]
+            new, tail, known = self._advance(x, old, n0, known, block_keys)
+            if new is not None:
+                self._room(B, n0 // r + new.shape[1], d, raw_k.dtype)
+                self.blocks[:, n0 // r : n0 // r + new.shape[1]] = new
+            self.tail, self._known = tail, [known] * len(pads)
+        else:
+            tails, knowns = [], []
+            for b, ((lo, hi, n0), known) in enumerate(zip(spans, self._known)):
+                row = None if old is None else old[b : b + 1]
+                new, tail, known = self._advance(raw_k[b : b + 1, lo:hi], row, n0, known, block_keys)
+                if new is not None:
+                    self._room(B, n0 // r + new.shape[1], d, raw_k.dtype)
+                    self.blocks[b : b + 1, n0 // r : n0 // r + new.shape[1]] = new
+                tails.append((tail, 1))
+                knowns.append(known)
+            self.tail, self._known = _stack(tails, newest_last=True), knowns
+        self._cut = 0
+        self._idx = t0 + S
+        return self._idx
+
+    def _advance(self, x: mx.array, old: Optional[mx.array], n0: int, known: int, block_keys):
+        """For sequences of `n0` tokens that get the raw keys `x` [b, c, d]: the
+        keys of the blocks this completes (None: no block), the tail after it
+        and the raw keys that tail holds of a sequence."""
+        r, c, cap = self.ratio, x.shape[1], 2 * self.keep
+        if c == 0:
+            return None, old, known
+        p = n0 % r
+        new = None
+        if (p + c) // r:
+            if p > known:
+                raise ValueError("the indexer cache does not hold the raw keys of its unfinished block")
+            rows = x if p == 0 else mx.concatenate([old[:, old.shape[1] - p :], x], axis=1)
+            full = (p + c) // r * r
+            new = block_keys(rows if rows.shape[1] == full else rows[:, :full], n0 // r)
+        if c >= cap:
+            tail = x if c == cap else x[:, c - cap :]
+        elif old is None:
+            tail = x
+        else:
+            tail = mx.concatenate([old, x], axis=1)
+            if tail.shape[1] > cap:
+                tail = tail[:, tail.shape[1] - cap :]
+        return new, tail, min(cap, known + c)
+
+    # -- the cache interface of mlx-lm -----------------------------------------------
+
+    def is_trimmable(self) -> bool:
+        return True
+
+    def trim(self, n: int) -> int:
+        n = min(self._idx, n)
+        if n <= 0:
+            return 0
+        if self._ends is not None:
+            raise ValueError("the indexer cache cannot trim inside a right-padded prompt")
+        for length, known in zip(self._lengths(), self._known):
+            # The raw keys of the block the trim leaves unfinished.
+            if known - n < max(0, length - n) % self.ratio:
+                raise ValueError(
+                    f"the indexer cache holds a sequence's newest {known} raw keys: "
+                    f"a trim of {n} rows needs older ones"
+                )
+        self._known = [max(0, k - n) for k in self._known]
+        self._cut += n
+        self._idx -= n
+        return n
+
+    def size(self) -> int:
+        return self._idx
+
+    def empty(self) -> bool:
+        return self._idx == 0
+
+    @property
+    def nbytes(self) -> int:
+        return sum(a.nbytes for a in self.arrays())
+
+    @property
+    def state(self):
+        """(block keys, newest raw keys). The positions are in the meta state."""
+        tail = self._tail_rows()
+        ref = tail if tail is not None else self.blocks
+        if ref is None:
+            return ()
+        B, d = ref.shape[0], ref.shape[2]
+        n = max(self._lengths()) // self.ratio
+        if self.blocks is None or n == 0:
+            blocks = mx.zeros((B, 0, d), ref.dtype)
+        else:
+            blocks = self.blocks if self.blocks.shape[1] == n else self.blocks[:, :n]
+        rows = min(self.keep, max(self._known))
+        if tail is None or rows == 0:
+            tail = mx.zeros((B, 0, d), ref.dtype)
+        elif tail.shape[1] > rows:
+            tail = tail[:, tail.shape[1] - rows :]
+        return blocks, tail
+
+    @state.setter
+    def state(self, v) -> None:
+        self._clear()
+        if v is None or len(v) == 0:
+            return
+        blocks, tail = v
+        self.blocks = blocks if blocks.shape[1] else None
+        self.tail = tail if tail.shape[1] else None
+        self._placed = False
+
+    @property
+    def meta_state(self):
+        def text(values):
+            return "" if values is None else ",".join(str(int(v)) for v in values)
+
+        known = [min(self.keep, k) for k in self._known]
+        return (str(self._idx), str(self.ratio), str(self.keep), text(self._pad), text(known))
+
+    @meta_state.setter
+    def meta_state(self, v) -> None:
+        idx, ratio, keep, pad, known = v
+        self._idx, self.ratio, self.keep = int(idx), int(ratio), int(keep)
+        self._pad = [int(i) for i in pad.split(",")] if pad else None
+        self._known = [int(i) for i in known.split(",")]
+        self._placed = True
+
+    # -- batches (the calls of mlx-lm's batch generator) -------------------------------
+
+    @classmethod
+    def merge(cls, caches: List["QSAIndexerCache"]) -> "QSAIndexerCache":
+        """Single sequences as one batch, padded on the left to the longest."""
+        if any(c._pad is not None or c._ends is not None for c in caches):
+            raise ValueError("the indexer cache merges single sequences")
+        first = caches[0]
+        lengths = [c._idx for c in caches]
+        out = cls(first.ratio, first.keep)
+        out._idx = max(lengths)
+        out._pad = [out._idx - n for n in lengths]
+        out._known = [c._known[0] for c in caches]
+        out.blocks = _stack(
+            [(None if c.blocks is None or n < c.ratio else c.blocks[:, : n // c.ratio], 1)
+             for c, n in zip(caches, lengths)],
+            newest_last=False,
+        )
+        out.tail = _stack([(c._tail_rows(), 1) for c in caches], newest_last=True)
+        return out
+
+    def extract(self, idx: int) -> "QSAIndexerCache":
+        """Sequence `idx` as a cache of its own, without padding."""
+        out = type(self)(self.ratio, self.keep)
+        row = 0 if self._pad is None else idx
+        n, known = self._lengths()[row], self._known[row]
+        if self.blocks is not None and n >= self.ratio:
+            out.blocks = mx.contiguous(self.blocks[idx : idx + 1, : n // self.ratio])
+        tail = self._tail_rows()
+        if tail is not None and known:
+            out.tail = mx.contiguous(tail[idx : idx + 1, tail.shape[1] - known :])
+        out._idx, out._known = n, [known]
+        return out
+
+    def filter(self, batch_indices) -> None:
+        """Keep the given sequences, then drop the padding all of them share."""
+        if self._pad is None:
+            raise ValueError("the indexer cache filters a batch")
+        keep = batch_indices.tolist() if hasattr(batch_indices, "tolist") else batch_indices
+        keep = [int(i) for i in keep]
+        if keep != list(range(len(self._pad))):
+            rows = mx.array(keep)
+            tail = self._tail_rows()
+            self.blocks = None if self.blocks is None else self.blocks[rows]
+            self.tail, self._cut = (None if tail is None else tail[rows]), 0
+            self._pad = [self._pad[i] for i in keep]
+            self._known = [self._known[i] for i in keep]
+            if self._ends is not None:
+                self._ends = [self._ends[i] for i in keep]
+                self._right = [self._right[i] for i in keep]
+        shift = min(self._pad)
+        if shift > 0:
+            self._pad = [p - shift for p in self._pad]
+            self._idx -= shift
+            if self._ends is not None:
+                self._ends = [e - shift for e in self._ends]
+
+    def extend(self, other: "QSAIndexerCache") -> None:
+        """Add the sequences of another batch."""
+        if self._pad is None or other._pad is None or self._ends is not None or other._ends is not None:
+            raise ValueError("the indexer cache extends a batch with a batch")
+        top = max(self._idx, other._idx)
+        mine, theirs = len(self._pad), len(other._pad)
+        self.blocks = _stack([(self.blocks, mine), (other.blocks, theirs)], newest_last=False)
+        self.tail = _stack(
+            [(self._tail_rows(), mine), (other._tail_rows(), theirs)], newest_last=True
+        )
+        self._cut = 0
+        self._pad = [p + top - self._idx for p in self._pad] + [
+            p + top - other._idx for p in other._pad
+        ]
+        self._known = self._known + other._known
+        self._idx = top
+
+    def prepare(self, *, left_padding=None, lengths=None, right_padding=None) -> None:
+        if left_padding is not None:
+            if self._idx:
+                raise ValueError("Left padding can only be added to an empty indexer cache")
+            pads = [0] * len(left_padding) if self._pad is None else self._pad
+            self._pad = [p + int(q) for p, q in zip(pads, left_padding)]
+            self._known = [0] * len(self._pad)
+        if right_padding is not None and max(right_padding) > 0:
+            if lengths is None or self._pad is None:
+                raise ValueError("a right-padded prompt needs a batch and its lengths")
+            self._ends = [self._idx + int(n) for n in lengths]
+            self._right = [int(p) for p in right_padding]
+
+    def finalize(self) -> None:
+        """The attention cache rolls the right padding to the left: the sequences
+        start that many columns later."""
+        if self._right is not None:
+            self._pad = [p + q for p, q in zip(self._pad, self._right)]
+            self._ends = self._right = None
+
+
+# `CacheList.from_state` finds a cache's class by its name in mlx-lm's cache module.
+if not hasattr(_lm_cache, QSAIndexerCache.__name__):
+    setattr(_lm_cache, QSAIndexerCache.__name__, QSAIndexerCache)
+
+
+def _indexer_cache(indexer: "QSAIndexer") -> Any:
+    """The indexer cache of a new request (MAXMLX_QWEN4_INDEXER_CACHE: `blocks`,
+    the default, or `tokens` for a `KVCache` in token rows)."""
+    if os.environ.get("MAXMLX_QWEN4_INDEXER_CACHE", "blocks").strip().lower() == "tokens":
+        return KVCache()
+    return QSAIndexerCache(indexer.compress_ratio)
+
+
+def _indexer_arrays(cache: Any) -> Tuple[mx.array, ...]:
+    if isinstance(cache, QSAIndexerCache):
+        return cache.arrays()
+    return (cache.keys, cache.values)
+
+
 class QSAIndexer(nn.Module):
     """Select, per query, a budget of compressed key blocks."""
 
@@ -525,6 +905,15 @@ class QSAIndexer(nn.Module):
         cache.values[..., n - S : n, :] = block_keys[:, None]
         return keys
 
+    def _block_keys(self, rows: mx.array, first: int) -> mx.array:
+        """The keys of the complete blocks that `rows` [B, m * r, d] hold; the
+        first is block `first` of its sequence (`QSAIndexerCache.append`)."""
+        B, n, d = rows.shape
+        r = self.compress_ratio
+        pooled = rows.reshape(B, n // r, r, d).astype(mx.float32).mean(axis=2)
+        keys = self.block_rope(self.k_layernorm(pooled.astype(rows.dtype)), offset=first)
+        return keys.astype(rows.dtype)
+
     def __call__(self, x: mx.array, cache: Optional[Any] = None):
         """The key positions of each query and their mask, [B, S, (k + 1) * r]: the
         picked blocks, then the query's own partial block. None when all keys fit in
@@ -538,18 +927,28 @@ class QSAIndexer(nn.Module):
         raw_k = qk[..., split:].reshape(B, S, self.head_dim)
 
         offset = cache.offset if cache is not None else 0
+        if not isinstance(offset, int):
+            # A `BatchKVCache` adds the new rows to its offset array in place
+            # (`+=` keeps the object): take the positions before the update.
+            offset = offset + 0
         # With left padding, each row's blocks start at its first real token.
         pad = getattr(cache, "left_padding", None)
-        if cache is not None:
-            raw_k = self._update_cache(raw_k, cache, pad)
-        kv_len = raw_k.shape[1]
+        compact = isinstance(cache, QSAIndexerCache)
+        if compact:
+            kv_len = cache.append(raw_k, self._block_keys)
+        else:
+            if cache is not None:
+                raw_k = self._update_cache(raw_k, cache, pad)
+            kv_len = raw_k.shape[1]
 
         # Every visible token fits in the budget: the causal mask is enough.
         if kv_len <= self.token_budget:
             return None
 
         n_blocks = kv_len // r
-        if cache is None:
+        if compact:
+            block_keys = cache.block_keys(n_blocks, raw_k)
+        elif cache is None:
             blocks = raw_k[:, : n_blocks * r].reshape(B, n_blocks, r, self.head_dim)
             block_keys = blocks.astype(mx.float32).mean(axis=2).astype(raw_k.dtype)
             block_keys = self.block_rope(self.k_layernorm(block_keys))
@@ -660,7 +1059,8 @@ class Attention(nn.Module):
         cache: Optional[Any] = None,
     ) -> mx.array:
         B, S, _ = x.shape
-        # `cache` holds the attention keys and values, then the indexer keys.
+        # `cache` holds the attention keys and values, then the indexer's cache
+        # (`QSAIndexerCache`, or a `KVCache` in token rows).
         kv_cache, idx_cache = (
             (cache[0], cache[1]) if cache is not None else (None, None)
         )
@@ -710,9 +1110,7 @@ class Attention(nn.Module):
                 mask = _key_mask(*selection, kv_len)
             elif kv_cache is not None:
                 # Nothing reads the indexer cache: keep its graph from growing.
-                kv_cache.keys = mx.depends(
-                    kv_cache.keys, (idx_cache.keys, idx_cache.values)
-                )
+                kv_cache.keys = mx.depends(kv_cache.keys, _indexer_arrays(idx_cache))
             out = scaled_dot_product_attention(
                 q, k, v, cache=kv_cache, scale=self.scale, mask=mask
             )
@@ -1299,7 +1697,7 @@ class TextModel(nn.Module):
         for layer in self.layers:
             if layer.layer_type == "full_attention":
                 # The attention keys and values, then the indexer's keys.
-                caches.append(CacheList(KVCache(), KVCache()))
+                caches.append(CacheList(KVCache(), _indexer_cache(layer.self_attn.indexer)))
             else:
                 # The deltanet conv and recurrent state; a PLE layer adds its
                 # conv state and n-gram context.

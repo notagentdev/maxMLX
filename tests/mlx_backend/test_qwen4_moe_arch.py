@@ -1233,3 +1233,261 @@ def test_paced_prefill_gives_the_logits_of_an_unpaced_one(float_model, monkeypat
         out[pace] = np.array(mx.concatenate(parts, axis=1))
         assert bool(calls) == bool(pace)
     assert np.array_equal(out[0], out[4])
+
+
+# -- the indexer's cache --------------------------------------------------------------
+
+
+def _picked(selection):
+    """The key positions each query reads, sorted; -1 where it reads none."""
+    tok, valid = (np.array(v) for v in selection)
+    return np.sort(np.where(valid, tok, -1), axis=-1)
+
+
+def _block_cache():
+    return qwen4_moe.QSAIndexerCache(TEXT["indexer_compress_ratio"])
+
+
+@pytest.mark.parametrize("dtype", [mx.float32, mx.bfloat16])
+def test_block_key_cache_picks_what_the_token_rows_pick(dtype):
+    """One sequence in chunks, single rows and windows that lose part of their
+    rows again: the block keys and the picked keys equal those of a `KVCache`
+    in token rows, bit for bit."""
+    from mlx_lm.models.cache import KVCache
+
+    layer = _attention()
+    layer.set_dtype(dtype)
+    ix, r = layer.indexer, TEXT["indexer_compress_ratio"]
+    mx.random.seed(5)
+    rows, blocks = KVCache(), _block_cache()
+    steps = [24, 80, 1, 1, 1, 1, 1, 7, -5, 3, -2, 1, 6, -6, 9, 1, 130, -60, 2]
+    for n in steps:
+        if n < 0:
+            assert rows.trim(-n) == blocks.trim(-n) == -n
+            continue
+        x = mx.random.normal((1, n, TEXT["hidden_size"])).astype(dtype)
+        want, got = ix(x, rows), ix(x, blocks)
+        assert blocks.size() == rows.offset and blocks.offset == rows.offset
+        nb = rows.offset // r
+        assert mx.array_equal(blocks.block_keys(nb, x), rows.values[:, 0, r - 1 : nb * r : r])
+        assert (want is None) == (got is None)
+        if want is not None:
+            assert mx.array_equal(want[0], got[0]) and mx.array_equal(want[1], got[1])
+    # 48 block keys and the newest 64 raw keys, against 195 raw keys and 195 block keys.
+    state = blocks.state
+    assert [tuple(a.shape[1:]) for a in state] == [(195 // r, 32), (64, 32)]
+
+
+def test_block_key_cache_refuses_a_trim_past_its_raw_keys():
+    """A trim leaves a block unfinished. Its raw keys are in the tail for a trim
+    of up to 2 * keep - 3 rows; a longer trim has to raise."""
+    ix = _attention().indexer
+    cache = qwen4_moe.QSAIndexerCache(4, keep=8)
+    ix(mx.random.normal((1, 42, TEXT["hidden_size"])), cache)
+    assert cache.trim(13) == 13 and cache.size() == 29  # 16 raw keys: 29 % 4 = 1 <= 16 - 13
+    ix(mx.random.normal((1, 3, TEXT["hidden_size"])), cache)
+    with pytest.raises(ValueError, match="needs older ones"):
+        cache.trim(5)  # 6 raw keys are left: 27 % 4 = 3 > 6 - 5
+    assert cache.size() == 32
+    assert cache.trim(4) == 4  # to a block boundary: no raw key is needed
+
+
+def test_block_key_cache_state():
+    """The state is the block keys and the newest `keep` raw keys, whatever
+    path led to it; with its meta state it gives the cache back, also through
+    `CacheList.from_state` (mlx-lm finds the class by name)."""
+    from mlx_lm.models.cache import CacheList, KVCache
+
+    ix = _attention().indexer
+    xs = _hidden(150, 9, 4, seed=2)
+    straight, trimmed = _block_cache(), _block_cache()
+    for x in xs[:2]:
+        ix(x, straight)
+        ix(x, trimmed)
+    ix(xs[2], trimmed)
+    trimmed.trim(4)
+    assert trimmed.meta_state == straight.meta_state == ("159", "4", "64", "", "64")
+    for a, b in zip(straight.state, trimmed.state):
+        assert mx.array_equal(a, b)
+    assert [tuple(a.shape) for a in straight.state] == [(1, 39, 32), (1, 64, 32)]
+
+    entry = CacheList(KVCache(), straight)
+    entry[0].state = (mx.zeros((1, 2, 159, 4)), mx.zeros((1, 2, 159, 4)))
+    again = CacheList.from_state(entry.state, entry.meta_state)
+    assert isinstance(again[1], qwen4_moe.QSAIndexerCache) and again[1].size() == 159
+    more = _hidden(1, 3, 1, seed=3)
+    for x in more:
+        want, got = ix(x, straight), ix(x, again[1])
+        assert mx.array_equal(want[0], got[0]) and mx.array_equal(want[1], got[1])
+    # A state alone does not say where the sequence ends.
+    bare = _block_cache()
+    bare.state = straight.state
+    with pytest.raises(ValueError, match="meta state"):
+        ix(more[0], bare)
+
+
+def test_a_batch_cache_gives_its_positions_before_the_update():
+    """`BatchKVCache` adds the new rows to its offset array in place. The
+    indexer reads the positions of its queries before it updates the cache: one
+    sequence picks the same keys in a batch cache as in a `KVCache`."""
+    from mlx_lm.models.cache import KVCache
+
+    ix = _attention().indexer
+    xs = _hidden(24, 40, 1, 1, 1, 1, 1, seed=4)
+    one, batch = KVCache(), KVCache.merge([KVCache()])
+    for x in xs:
+        want, got = ix(x, one), ix(x, batch)
+        if want is not None:
+            assert np.array_equal(_picked(want), _picked(got))
+
+
+def test_block_key_cache_in_a_batch():
+    """The calls of mlx-lm's batch generator (merge, a right-padded prompt,
+    decode rows, a request that joins, one that leaves, extract): every real
+    query picks the keys it picks with `BatchKVCache` token rows."""
+    from mlx_lm.models.cache import KVCache
+
+    ix = _attention().indexer
+    H = TEXT["hidden_size"]
+    mx.random.seed(9)
+
+    def step(n, a, b, real):
+        x = mx.random.normal((len(real), n, H))
+        want, got = ix(x, a), ix(x, b)
+        assert a.size() == b.size() and (want is None) == (got is None)
+        if want is not None:
+            want, got = _picked(want), _picked(got)
+            for row, queries in enumerate(real):
+                assert np.array_equal(want[row, :queries], got[row, :queries])
+
+    def both(call, *args, **kwargs):
+        for cache in (a, b):
+            getattr(cache, call)(*args, **kwargs)
+        assert a.left_padding.tolist() == b.left_padding.tolist()
+        assert a.offset.tolist() == b.offset.tolist()
+
+    a = KVCache.merge([KVCache(), KVCache()])
+    b = qwen4_moe.QSAIndexerCache.merge([_block_cache(), _block_cache()])
+    assert b.empty() and b.left_padding.tolist() == [0, 0]
+    # A prompt of 30 and 21 tokens in chunks of 16 and 14 columns.
+    both("prepare", lengths=[30, 21], right_padding=[0, 9])
+    step(16, a, b, [16, 16])
+    step(14, a, b, [14, 5])
+    both("finalize")
+    assert b.left_padding.tolist() == [0, 9]
+    for _ in range(6):
+        step(1, a, b, [1, 1])
+    # A request with 40 tokens of history joins.
+    history = (KVCache(), _block_cache())
+    x = mx.random.normal((1, 40, H))
+    for cache in history:
+        ix(x, cache)
+    a.extend(KVCache.merge([history[0]]))
+    b.extend(qwen4_moe.QSAIndexerCache.merge([history[1]]))
+    assert a.left_padding.tolist() == b.left_padding.tolist() == [4, 13, 0]
+    for _ in range(5):
+        step(1, a, b, [1, 1, 1])
+    both("prepare", lengths=[9, 4, 7], right_padding=[0, 5, 2])
+    step(9, a, b, [9, 4, 7])
+    both("finalize")
+    for _ in range(5):
+        step(1, a, b, [1, 1, 1])
+    # The first request leaves: the others lose the padding they share.
+    both("filter", [1, 2])
+    assert b.left_padding.tolist() == [16, 0] and b.size() == 57
+    for _ in range(6):
+        step(1, a, b, [1, 1])
+    # The second request goes on alone, with a window that is cut back.
+    a, b = a.extract(0), b.extract(0)
+    assert b.size() == a.offset == 47 and b.left_padding is None
+    for n in (1, 5, 1):
+        step(n, a, b, [n])
+    assert a.trim(3) == b.trim(3) == 3
+    for n in (1, 1, 1, 1):
+        step(n, a, b, [n])
+
+
+def _cache_kinds(model, monkeypatch):
+    """A cache with token-row indexer caches and one with block keys."""
+    monkeypatch.setenv("MAXMLX_QWEN4_INDEXER_CACHE", "tokens")
+    rows = model.make_cache()
+    monkeypatch.delenv("MAXMLX_QWEN4_INDEXER_CACHE")
+    blocks = model.make_cache()
+    kinds = [{type(c[1]).__name__ for c in cache if hasattr(c, "caches")} for cache in (rows, blocks)]
+    assert kinds == [{"KVCache"}, {"QSAIndexerCache"}]
+    return rows, blocks
+
+
+def test_block_key_caches_keep_the_logits(float_model, monkeypatch):
+    """The whole model, a prompt in two chunks, single rows and a verify window
+    that is rolled back: the logits with block-key indexer caches equal those
+    with token rows bit for bit, and the indexer caches are an eighth."""
+    ids = _ids(seed=17, n=140)
+    out = []
+    for cache in _cache_kinds(float_model, monkeypatch):
+        parts = [_logits(float_model, ids[:, :24], cache), _logits(float_model, ids[:, 24:110], cache)]
+        parts += [_logits(float_model, ids[:, t : t + 1], cache) for t in range(110, 116)]
+        # A window of 5 rows, rolled back as the worker does it; then other rows.
+        kept = [None if c.is_trimmable() else (list(c.state), c.meta_state) for c in cache]
+        parts.append(_logits(float_model, ids[:, 116:121], cache))
+        for c, snap in zip(cache, kept):
+            if snap is None:
+                c.trim(5)
+            else:
+                c.state, c.meta_state = list(snap[0]), snap[1]
+        parts += [_logits(float_model, ids[:, 121:124], cache), _logits(float_model, ids[:, 124:125], cache)]
+        out.append((np.array(mx.concatenate(parts, axis=1)), cache))
+    (want, rows), (got, blocks) = out
+    assert np.array_equal(want, got)
+    r, d = TEXT["indexer_compress_ratio"], TEXT["indexer_head_dim"]
+    for a, b in zip(rows, blocks):
+        if hasattr(a, "caches"):
+            assert a[0].offset == b[1].size() == 120
+            assert sum(v.nbytes for v in a[1].state) == 2 * 120 * d * 4
+            assert sum(v.nbytes for v in b[1].state) == (120 // r + 64) * d * 4
+
+
+def test_prefix_store_gives_block_key_caches_back(float_model):
+    """A snapshot of the caches in the prefix store, restored into new caches:
+    the next rows give the logits of the cache the snapshot was taken from."""
+    from maxmlx.mlx_backend.prefix_cache import PrefixStore
+
+    ids = _ids(seed=19, n=110)
+    tokens = ids[0].tolist()
+    cache = float_model.make_cache()
+    _logits(float_model, ids[:, :96], cache)
+    store = PrefixStore(1 << 30)
+    store.insert(tokens[:96], cache)
+    want = [np.array(_logits(float_model, ids[:, t : t + 1], cache)) for t in range(96, 110)]
+    entry, usable = store.lookup(tokens)
+    assert usable == 96
+    restored = store.restore(float_model, entry, usable)
+    assert isinstance(restored[float_model.language_model.model.first_attention][1], qwen4_moe.QSAIndexerCache)
+    got = [np.array(_logits(float_model, ids[:, t : t + 1], restored)) for t in range(96, 110)]
+    assert all(np.array_equal(a, b) for a, b in zip(want, got))
+
+
+def test_batch_generator_with_block_key_caches(float_model, monkeypatch):
+    """mlx-lm's batch generator (the server's engine without a drafter) on three
+    prompts of unequal lengths: block-key indexer caches give the tokens that
+    token rows give."""
+    from mlx_lm.generate import BatchGenerator
+
+    rng = np.random.default_rng(21)
+    prompts = [rng.integers(4, TEXT["vocab_size"], size=n).tolist() for n in (70, 41, 23)]
+    out = {}
+    for kind in ("tokens", "blocks"):
+        monkeypatch.setenv("MAXMLX_QWEN4_INDEXER_CACHE", kind)
+        gen = BatchGenerator(float_model, completion_batch_size=4, prefill_batch_size=4, prefill_step_size=32)
+        uids = gen.insert(prompts, [12, 20, 30])
+        tokens, classes = {u: [] for u in uids}, set()
+        while responses := gen.next_generated():
+            classes |= {type(c[1]).__name__ for c in gen._generation_batch.prompt_cache if hasattr(c, "caches")}
+            for r in responses:
+                if r.finish_reason != "stop":
+                    tokens[r.uid].append(int(r.token))
+        gen.close()
+        out[kind] = [tokens[u] for u in uids]
+        assert classes == {"BatchKVCache" if kind == "tokens" else "QSAIndexerCache"}
+    assert out["tokens"] == out["blocks"]
+    assert [len(t) for t in out["blocks"]] == [12, 20, 30]
